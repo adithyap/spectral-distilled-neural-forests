@@ -31,7 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-BASE_OUTPUT = Path("/content/sd_nf_outputs")
+_COLAB_BASE = Path("/content/sd_nf_outputs")
+BASE_OUTPUT = _COLAB_BASE if _COLAB_BASE.exists() else Path("content/sd_nf_outputs")
 
 
 # -------------------------------------------------------------------------------------------------
@@ -360,7 +361,25 @@ DATASETS = [
 ]
 
 
-def fetch_openml_dataset(cfg: DatasetConfig):
+def add_cyclical_features_df(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Adds sine/cosine encodings for medium-cardinality numeric columns to expose periodicity.
+    """
+    df_new = df.copy()
+    for col in df.columns:
+        if not pd.api.types.is_numeric_dtype(df[col]):
+            continue
+        vals = df[col].to_numpy()
+        unique_vals = np.unique(vals[~pd.isna(vals)])
+        n_unique = len(unique_vals)
+        if 7 <= n_unique <= 50 and unique_vals.max() > 0:
+            norm = 2 * np.pi * vals / unique_vals.max()
+            df_new[f"{col}_sin"] = np.sin(norm)
+            df_new[f"{col}_cos"] = np.cos(norm)
+    return df_new
+
+
+def fetch_openml_dataset(cfg: DatasetConfig, preserve_order: bool = False):
     print(f"[data] Downloading OpenML dataset '{cfg.name}' (id={cfg.openml_id})")
     dataset = openml.datasets.get_dataset(cfg.openml_id)
     X, y, categorical_indicator, feature_names = dataset.get_data(
@@ -369,7 +388,10 @@ def fetch_openml_dataset(cfg: DatasetConfig):
     df = X.copy()
     df["target"] = y
     if cfg.sample_size and len(df) > cfg.sample_size:
-        df = df.sample(cfg.sample_size, random_state=SEED)
+        if preserve_order:
+            df = df.iloc[: cfg.sample_size]
+        else:
+            df = df.sample(cfg.sample_size, random_state=SEED)
     y = df["target"]
     X = df.drop(columns=["target"])
     cat_cols = [col for col, is_cat in zip(feature_names, categorical_indicator) if is_cat]
@@ -400,6 +422,7 @@ def make_preprocessor(cat_cols: List[str], num_cols: List[str]) -> ColumnTransfo
 
 def prepare_data(cfg: DatasetConfig):
     X, y, cat_cols, num_cols = fetch_openml_dataset(cfg)
+    qt = None
 
     # Optional quantile binning for electricity to make oblique splits act more like axis-aligned cuts.
     if cfg.name == "electricity":
@@ -407,20 +430,6 @@ def prepare_data(cfg: DatasetConfig):
 
         qt = QuantileTransformer(n_quantiles=64, output_distribution="uniform", random_state=SEED)
         X = pd.DataFrame(qt.fit_transform(X), columns=X.columns, index=X.index)
-
-    def add_cyclical_features_df(df: pd.DataFrame) -> pd.DataFrame:
-        df_new = df.copy()
-        for col in df.columns:
-            if not pd.api.types.is_numeric_dtype(df[col]):
-                continue
-            vals = df[col].to_numpy()
-            unique_vals = np.unique(vals[~pd.isna(vals)])
-            n_unique = len(unique_vals)
-            if 7 <= n_unique <= 50 and unique_vals.max() > 0:
-                norm = 2 * np.pi * vals / unique_vals.max()
-                df_new[f"{col}_sin"] = np.sin(norm)
-                df_new[f"{col}_cos"] = np.cos(norm)
-        return df_new
 
     if cfg.name == "electricity":
         X = add_cyclical_features_df(X)
@@ -459,6 +468,9 @@ def prepare_data(cfg: DatasetConfig):
         "classes": label_classes,
         "feature_names": feature_names,
         "preprocessor": preprocessor,
+        "quantile_transformer": qt,
+        "cat_cols": cat_cols,
+        "num_cols": num_cols,
     }
 
 
@@ -808,25 +820,35 @@ def calibrate_probs(probs_val: np.ndarray, y_val: np.ndarray, probs_test: np.nda
     return cal_probs, best_temp
 
 
-def measure_latency_torch(model: nn.Module, X, n_samples: int = 256, batch_size: int = 32) -> float:
-    model_cpu = copy.deepcopy(model).to("cpu").eval()
+def measure_latency_torch(
+    model: nn.Module,
+    X,
+    n_samples: int = 256,
+    batch_size: int = 32,
+    device: torch.device | str | None = None,
+) -> float:
+    target_device = torch.device(device) if device else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+    model_dev = copy.deepcopy(model).to(target_device).eval()
     xs = X if not hasattr(X, "todense") else X.todense()
     xs = np.array(xs)
     xs = xs[:n_samples]
-    tensor = torch.tensor(xs, dtype=torch.float32)
+    tensor = torch.tensor(xs, dtype=torch.float32, device=target_device)
     # warmup
     with torch.no_grad():
-        out = model_cpu(tensor[:batch_size])
+        out = model_dev(tensor[: min(batch_size, len(tensor))])
         if isinstance(out, tuple):
             out = out[0]
-    import time
+    if target_device.type == "cuda":
+        torch.cuda.synchronize()
 
     start = time.time()
     with torch.no_grad():
         for i in range(0, len(tensor), batch_size):
-            out = model_cpu(tensor[i : i + batch_size])
+            out = model_dev(tensor[i : i + batch_size])
             if isinstance(out, tuple):
                 out = out[0]
+        if target_device.type == "cuda":
+            torch.cuda.synchronize()
     elapsed = (time.time() - start) * 1000.0
     count = len(tensor)
     return elapsed / count if count else None
@@ -873,7 +895,7 @@ def measure_latency_jit(model: nn.Module, X, n_samples: int = 256) -> float:
 def measure_latency_sparse(model: NeuralForest, X, n_samples: int = 256) -> float:
     """
     Sparse, active-path latency using a pure-NumPy inference loop that computes
-    only the visited nodes and the reached leaf head per tree.
+    only the visited nodes and the reached leaf head per tree (simulated single-threaded CPU).
     """
     xs = X if not hasattr(X, "todense") else X.todense()
     xs = np.array(xs)[:n_samples]
@@ -1407,6 +1429,15 @@ def run_experiments():
             }
         )
 
+        if cfg.name == "electricity":
+            plot_frequency_response_electricity(
+                teacher,
+                sd_model,
+                data["preprocessor"],
+                use_quad=use_quad,
+                output_path=ds_out / "frequency_response.png",
+            )
+
         # Diversity analysis
         eigvals_vanilla = eigen_spectrum(vanilla_model.spectral_weight_matrix().detach())
         eigvals_sd = eigen_spectrum(sd_model.spectral_weight_matrix().detach())
@@ -1450,6 +1481,7 @@ def run_experiments():
         f.write(summary_text)
     print("\n" + summary_text)
     plot_pareto(results_df, BASE_OUTPUT / "pareto_flops_auc.png")
+    plot_decision_boundary_comparison(BASE_OUTPUT / "decision_boundary_toy.png")
 
     if "google.colab" in sys.modules:
         os.system(f"zip -r /content/sd_nf_outputs.zip {BASE_OUTPUT} > /dev/null")
@@ -1531,6 +1563,131 @@ def plot_pareto(results_df: pd.DataFrame, path: Path):
     plt.close()
 
 
+def plot_frequency_response_electricity(
+    teacher_model,
+    sd_model: NeuralForest,
+    preprocessor,
+    use_quad: bool,
+    output_path: Path,
+    max_points: int = 8000,
+):
+    """
+    Plots the Fourier magnitude of predicted probabilities on Electricity to illustrate
+    how SD-NF suppresses high-frequency patterns (low-pass behavior).
+    """
+    cfg = next(c for c in DATASETS if c.name == "electricity")
+    X_seq, y_seq, _, _ = fetch_openml_dataset(cfg, preserve_order=True)
+    if cfg.name == "electricity":
+        from sklearn.preprocessing import QuantileTransformer
+
+        qt = QuantileTransformer(n_quantiles=64, output_distribution="uniform", random_state=SEED)
+        X_seq = pd.DataFrame(qt.fit_transform(X_seq), columns=X_seq.columns, index=X_seq.index)
+        X_seq = add_cyclical_features_df(X_seq)
+
+    X_seq_t = preprocessor.transform(X_seq)
+    if hasattr(preprocessor, "get_feature_names_out"):
+        feature_names = preprocessor.get_feature_names_out()
+    else:
+        feature_names = np.array([f"f{i}" for i in range(X_seq_t.shape[1])])
+    X_seq_aug, _ = augment_features_matrix(X_seq_t, feature_names, quad=use_quad)
+
+    if max_points and len(X_seq_aug) > max_points:
+        X_seq_aug = X_seq_aug[:max_points]
+        y_seq = y_seq[:max_points]
+
+    teacher_probs = teacher_model.predict_proba(X_seq_aug)
+    sd_probs = predict_proba_torch(sd_model, X_seq_aug)
+    if teacher_probs.shape[1] == 2:
+        teacher_signal = teacher_probs[:, 1]
+        sd_signal = sd_probs[:, 1]
+    else:
+        teacher_signal = np.max(teacher_probs, axis=1)
+        sd_signal = np.max(sd_probs, axis=1)
+
+    teacher_signal = teacher_signal - teacher_signal.mean()
+    sd_signal = sd_signal - sd_signal.mean()
+    freq = np.fft.rfftfreq(len(teacher_signal), d=1.0)
+    teacher_mag = np.abs(np.fft.rfft(teacher_signal))
+    sd_mag = np.abs(np.fft.rfft(sd_signal))
+
+    plt.figure(figsize=(8, 5))
+    plt.semilogy(freq, teacher_mag, label="Teacher (XGB)")
+    plt.semilogy(freq, sd_mag, label="SD-NF (ours)")
+    plt.axvspan(freq.max() * 0.25, freq.max(), color="gray", alpha=0.15, label="High-frequency")
+    plt.xlabel("Normalized frequency")
+    plt.ylabel("Amplitude |FFT|")
+    plt.title("Electricity: prediction spectrum (low-pass behavior)")
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(output_path, dpi=250, bbox_inches="tight")
+    plt.close()
+
+
+def plot_decision_boundary_comparison(output_path: Path):
+    """
+    Generates a visual comparison of axis-aligned GBDT vs oblique SD-NF on a rotated XOR toy task.
+    """
+    from sklearn.datasets import make_blobs
+    from matplotlib.colors import ListedColormap
+
+    X, y = make_blobs(n_samples=1200, centers=4, n_features=2, random_state=42)
+    y = np.logical_xor(X[:, 0] > 0, X[:, 1] > 0).astype(int)
+
+    theta = np.radians(45)
+    rotation = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+    X = X @ rotation
+
+    xgb_model = xgb.XGBClassifier(n_estimators=80, max_depth=4, learning_rate=0.1, tree_method="hist")
+    xgb_model.fit(X, y)
+    teacher_logits = prob_to_logits(xgb_model.predict_proba(X))
+
+    train_loader = make_dataloader(X, y, batch_size=128, teacher_logits=teacher_logits)
+    val_loader = make_dataloader(X, y, batch_size=128, shuffle=False, teacher_logits=teacher_logits)
+    sd_nf = NeuralForest(num_trees=3, depth=3, input_dim=2, num_classes=2, gate="entmax")
+    sd_model, _, _ = train_sd_nf(
+        train_loader,
+        val_loader,
+        sd_nf,
+        epochs=18,
+        lr=5e-3,
+        lambda_sdr=0.02,
+        lambda_sparse=5e-4,
+        ce_weight=0.5,
+        grad_clip=5.0,
+        temperature=2.5,
+        progress_label="toy-sd-nf",
+    )
+
+    xx, yy = np.meshgrid(
+        np.linspace(X[:, 0].min() - 2, X[:, 0].max() + 2, 240),
+        np.linspace(X[:, 1].min() - 2, X[:, 1].max() + 2, 240),
+    )
+    grid = np.c_[xx.ravel(), yy.ravel()]
+    z_xgb = xgb_model.predict_proba(grid)[:, 1].reshape(xx.shape)
+    z_sd = predict_proba_torch(sd_model, grid)[:, 1].reshape(xx.shape)
+
+    cmap_pts = ListedColormap(["#1f77b4", "#d62728"])
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2), sharex=True, sharey=True)
+    plots = [
+        (axes[0], z_xgb, "GBDT (axis-aligned)"),
+        (axes[1], z_sd, "SD-NF (oblique)"),
+    ]
+    for ax, zz, title in plots:
+        cs = ax.contourf(xx, yy, zz, levels=20, cmap="coolwarm", alpha=0.85)
+        ax.contour(xx, yy, zz, levels=[0.5], colors="k", linewidths=1.25, linestyles="--")
+        ax.scatter(X[:, 0], X[:, 1], c=y, cmap=cmap_pts, s=12, edgecolor="white", linewidth=0.5, alpha=0.9)
+        ax.set_title(title)
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.colorbar(cs, ax=axes, fraction=0.046, pad=0.04, label="P(y=1)")
+    fig.suptitle("Inductive bias on rotated XOR: SD-NF learns one oblique cut", y=1.02)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(output_path, dpi=250, bbox_inches="tight")
+    plt.close()
+
+
 # -------------------------------------------------------------------------------------------------
 # Summary text builder
 # -------------------------------------------------------------------------------------------------
@@ -1550,8 +1707,9 @@ def build_summary(results_df: pd.DataFrame) -> str:
                 f"{sd['auc'] - ds_df.loc['teacher_xgboost']['auc']:.4f}"
             )
         lines.append("")
-    lines.append("Note: latency_active_ms = Simulated sparse inference (unoptimized Python/NumPy).")
-    lines.append("      latency_ms = eager PyTorch; latency_jit_ms = TorchScript on CPU; primary efficiency metric is FLOPs.")
+    lines.append("Note: latency_ms = dense batch latency (PyTorch eager on GPU if available).")
+    lines.append("      latency_active_ms = simulated single-thread CPU (active-path NumPy loop).")
+    lines.append("      latency_jit_ms = TorchScript on CPU; primary efficiency metric is FLOPs.")
     return "\n".join(lines)
 
 
